@@ -4,6 +4,7 @@ import time
 import urllib.request
 import json
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 app = modal.App("mbc-p2p-swap")
@@ -12,7 +13,15 @@ volume = modal.Volume.from_name("mbc-p2p-swap-data", create_if_missing=True)
 image = modal.Image.debian_slim().pip_install("fastapi", "pydantic", "uvicorn")
 web_app = FastAPI(title="MBC P2P Swap API")
 
+web_app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 DB_PATH = "/data/p2p_swap.db"
+MBC_NODE_URL = "https://" + "oleksandr-dmytrovych-denisov--mbc-node-1-web.modal.run"
 
 
 def get_db():
@@ -40,6 +49,9 @@ def init_db():
             status TEXT DEFAULT 'OPEN',
             txid TEXT,
             created_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS processed_mbc_txs (
+            tx_hash TEXT PRIMARY KEY
         );
     """)
     conn.commit()
@@ -69,7 +81,7 @@ def check_blockchain_tx(coin: str, address: str, min_amount: float, txid: str) -
     try:
         if coin in ("DOGE", "LTC"):
             chain = "doge" if coin == "DOGE" else "ltc"
-            url = f"https://blockcypher.com{chain}/main/txs/{txid}"
+            url = "https://" + "blockcypher.com" + f"/v1/{chain}/main/txs/{txid}"
             req = urllib.request.urlopen(url, timeout=10)
             data = json.loads(req.read().decode())
             for out in data.get("outputs", []):
@@ -78,15 +90,15 @@ def check_blockchain_tx(coin: str, address: str, min_amount: float, txid: str) -
                     if received >= min_amount * 0.99:
                         return True
         elif coin == "USDT":
-            # Проверка транзакции в сети BNB Smart Chain (BEP-20) через публичный RPC
             payload = json.dumps({
                 "jsonrpc": "2.0",
                 "method": "eth_getTransactionReceipt",
                 "params": [txid],
                 "id": 1
             }).encode()
+            rpc_url = "https://" + "bsc-dataseed.binance.org/"
             req = urllib.request.Request(
-                "https://binance.org",
+                rpc_url,
                 data=payload,
                 headers={"Content-Type": "application/json"}
             )
@@ -94,10 +106,17 @@ def check_blockchain_tx(coin: str, address: str, min_amount: float, txid: str) -
             receipt = resp.get("result")
             if receipt and receipt.get("status") == "0x1":
                 clean_addr = address.lower().replace("0x", "")
+                usdt_contract = "0x55d398326f99059ff775485246999027b3197955"
                 for log in receipt.get("logs", []):
                     topics = log.get("topics", [])
-                    if len(topics) >= 3 and clean_addr in topics[2].lower():
-                        return True
+                    if (
+                        log.get("address", "").lower() == usdt_contract
+                        and len(topics) >= 3
+                        and clean_addr in topics[2].lower()
+                    ):
+                        received_usdt = int(log.get("data", "0x0"), 16) / 1e18
+                        if received_usdt >= min_amount * 0.99:
+                            return True
     except Exception:
         return False
     return False
@@ -107,6 +126,51 @@ def check_blockchain_tx(coin: str, address: str, min_amount: float, txid: str) -
 def startup():
     init_db()
     volume.commit()
+
+
+@web_app.get("/")
+def health():
+    return {"status": "online", "app": "MBC P2P Swap"}
+
+
+@web_app.get("/balance/{user_id}")
+def get_balance(user_id: str):
+    conn = get_db()
+    conn.execute("INSERT OR IGNORE INTO users (user_id, mbc_balance, mbc_frozen) VALUES (?, 0, 0)", (user_id,))
+    conn.commit()
+    user = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    return dict(user)
+
+
+@web_app.post("/deposit/sync")
+def sync_mbc_deposit(user_id: str, escrow_pool_address: str):
+    try:
+        resp = urllib.request.urlopen(f"{MBC_NODE_URL}/chain", timeout=10)
+        chain_data = json.loads(resp.read().decode())
+    except Exception:
+        raise HTTPException(502, "Нода MBC временно недоступна")
+
+    conn = get_db()
+    conn.execute("INSERT OR IGNORE INTO users (user_id, mbc_balance, mbc_frozen) VALUES (?, 0, 0)", (user_id,))
+    credited = 0.0
+
+    for block in chain_data.get("chain", []):
+        for idx, tx in enumerate(block.get("transactions", [])):
+            if tx.get("from") == user_id and tx.get("to") == escrow_pool_address:
+                tx_id = f"{block['index']}_{idx}_{tx['from']}_{tx['amount']}"
+                exists = conn.execute("SELECT 1 FROM processed_mbc_txs WHERE tx_hash = ?", (tx_id,)).fetchone()
+                if not exists:
+                    amt = float(tx["amount"])
+                    conn.execute("INSERT INTO processed_mbc_txs (tx_hash) VALUES (?)", (tx_id,))
+                    conn.execute("UPDATE users SET mbc_balance = mbc_balance + ? WHERE user_id = ?", (amt, user_id))
+                    credited += amt
+
+    conn.commit()
+    user = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    volume.commit()
+    return {"credited": credited, "balance": dict(user)}
 
 
 @web_app.get("/orders")
